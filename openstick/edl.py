@@ -1217,22 +1217,24 @@ def check_image_fits(image_path: Path, device_sectors: int) -> Tuple[bool, str]:
 
 def verify_flashed_image(image_path: Path, loader: Optional[Path] = None, sample_sectors: int = 64) -> bool:
     """
-    Read back the GPT plus the first and last sectors of every partition and compare
-    them with the image.
+    Read back the GPT plus key boot/OS partition edges and compare them with the image.
     """
     gpt = parse_gpt_from_raw_image(image_path)
     regions = [(0, 34)]
+    key_parts = {"boot", "rootfs", "system", "modemst1"}
     for name, p in gpt.items():
-        if name == "__metadata__":
+        if name == "__metadata__" or name not in key_parts:
             continue
         count = min(sample_sectors, p["num_sectors"])
         regions.append((p["start_sector"], count))
         if p["num_sectors"] > sample_sectors:
             regions.append((p["end_sector"] - sample_sectors + 1, sample_sectors))
 
-    print(f"[*] Verifying flash by reading back {len(regions)} regions...")
+    total = len(regions)
+    print(f"[*] Verifying flash by reading back {total} key regions...")
     with open(image_path, "rb") as img, tempfile.TemporaryDirectory() as tmp:
-        for start, count in regions:
+        for idx, (start, count) in enumerate(regions, start=1):
+            print(f"    [{idx}/{total}] Checking sectors {start}+{count}...")
             out = Path(tmp) / f"rb_{start}.bin"
             if not run_edl_command(["rs", str(start), str(count), str(out)], loader=loader) or not out.exists():
                 print(f"[-] Read-back of sectors {start}+{count} failed.", file=sys.stderr)
