@@ -15,6 +15,11 @@ import time
 from pathlib import Path
 from typing import Optional, Tuple
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 # Ensure package root is in python path
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -110,15 +115,11 @@ def ensure_device_in_edl(device: DeviceModel, dry_run: bool = False) -> bool:
             adb_dev = adb_devices[0]
             print(f"[+] Found ADB device: {adb_dev.serial} (State: {adb_dev.state})")
 
-            # Query modem IMEI before prepare_root() as well: on ro.secure=1 boards (e.g. HMUF),
-            # unprivileged shell can already read 'dumpsys iphonesubinfo', whereas restarting adbd
-            # briefly drops the USB FunctionFS / TCP ADB transport.
             _LAST_DETECTED_IMEI = adb.get_device_imei(adb_dev.serial, dry_run=dry_run)
 
             print("[*] Preparing root privileges on device...")
             adb.prepare_root(adb_dev.serial)
 
-            # Retry IMEI query after root elevation if unprivileged query returned None
             if not _LAST_DETECTED_IMEI:
                 _LAST_DETECTED_IMEI = adb.get_device_imei(adb_dev.serial, dry_run=dry_run)
             if _LAST_DETECTED_IMEI:
@@ -129,7 +130,6 @@ def ensure_device_in_edl(device: DeviceModel, dry_run: bool = False) -> bool:
             if edl.wait_for_edl(timeout=10, dry_run=dry_run):
                 return True
 
-            # If not in EDL, check if device rebooted into Fastboot mode
             fb_dev = fastboot.wait_for_device(timeout=8)
             if fb_dev:
                 print(f"[+] Device entered Fastboot mode ({fb_dev.serial}).")
@@ -141,7 +141,6 @@ def ensure_device_in_edl(device: DeviceModel, dry_run: bool = False) -> bool:
                 print("\n[!] Device entered Fastboot mode (USB 05C6:9091), but host has no fastboot driver bound.")
                 print("    Unplug the stick, hold the physical reset button while plugging into USB to enter 9008 directly.")
 
-            # If still not in EDL or Fastboot, try explicit adb reboot bootloader
             print("[*] Trying 'adb reboot bootloader'...")
             adb.reboot_to_bootloader(adb_dev.serial, dry_run=dry_run)
             fb_dev = fastboot.wait_for_device(timeout=15)
@@ -187,11 +186,9 @@ def ensure_device_in_edl(device: DeviceModel, dry_run: bool = False) -> bool:
 
         return False
 
-    # Attempt automatic software discovery and reboot before prompting hardware methods
     if attempt_software_reboot():
         return True
 
-    # Software reboot was not successful or no supported device found: prompt the user
     while not edl.is_edl_connected():
         show_adb_guidance(device)
         try:
@@ -225,7 +222,6 @@ def handle_partition_backup(
     if detected_imei is None and dry_run:
         detected_imei = "860123456789014"
 
-    # Prepare timestamped backup directory (including IMEI if detected)
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     backups_root = (PROJECT_ROOT / ".cache" / "dry_run_backups") if dry_run else (PROJECT_ROOT / "backups")
     dir_name = f"{device.id}_{timestamp}_{detected_imei}" if detected_imei else f"{device.id}_{timestamp}"
@@ -244,7 +240,6 @@ def handle_partition_backup(
     if loader:
         print(f"[*] Using Firehose programmer: {loader.name}")
 
-    # Execute full raw eMMC clone and automatic calibration extraction
     success = edl.execute_raw_emmc_backup(
         backup_dir=backup_dir,
         calibration_dir=calibration_dir,
@@ -253,7 +248,6 @@ def handle_partition_backup(
     )
 
     if success:
-        # Write metadata sidecar
         info = {
             "device_id": device.id,
             "device_name": device.name,
@@ -262,7 +256,7 @@ def handle_partition_backup(
             "created_at": datetime.datetime.now().isoformat(),
         }
         try:
-            (backup_dir / "backup_info.json").write_text(json.dumps(info, indent=2))
+            (backup_dir / "backup_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
         except OSError:
             pass
 
@@ -314,7 +308,7 @@ def backfill_backup_imei(backup_dir: Path, imei: str) -> Optional[Path]:
     info: dict = {}
     if info_path.is_file():
         try:
-            loaded = json.loads(info_path.read_text())
+            loaded = json.loads(info_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(loaded, dict):
                 info = loaded
         except (OSError, ValueError):
@@ -330,7 +324,7 @@ def backfill_backup_imei(backup_dir: Path, imei: str) -> Optional[Path]:
 
     info["imei"] = clean_imei
     try:
-        info_path.write_text(json.dumps(info, indent=2))
+        info_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
     except OSError:
         pass
 
@@ -368,10 +362,8 @@ def handle_linux_install(
         print("    Please ensure 'loaders/prog_emmc_firehose_8916.mbn' exists and retry.\n", file=sys.stderr)
         return False
 
-    # 1. Safety check: ensure calibration files exist
     if not edl.has_valid_calibration(calibration_dir, device.critical_partitions) and not dry_run:
         print(f"[!] Critical calibration files not detected in: {calibration_dir}")
-        # Try checking previous backups
         latest_backup = edl.find_latest_valid_backup(PROJECT_ROOT, device.id)
         if latest_backup:
             print(f"[*] Found previous backup in {latest_backup.name}. Extracting calibration files...")
@@ -382,7 +374,6 @@ def handle_linux_install(
             print("    Please run the backup step or place your partition files into calibration/ first.", file=sys.stderr)
             return False
 
-    # 2. Image resolution: custom image vs. GitHub Release / local dist
     raw_image: Optional[Path] = None
     if device.id == "custom" or custom_image_path:
         if not custom_image_path:
@@ -399,7 +390,6 @@ def handle_linux_install(
             print("[-] Failed to prepare custom raw image for flashing.", file=sys.stderr)
             return False
     else:
-        # Fetch latest release from GitHub (with fallback to local dist/ package if present)
         local_dist_zip = PROJECT_ROOT / "dist" / f"openstick-{device.id}-linux.zip"
         extracted_dir: Optional[Path] = None
 
@@ -454,7 +444,6 @@ def handle_linux_install(
                 print("[-] Failed downloading or extracting Linux release.", file=sys.stderr)
                 return False
 
-        # Locate raw eMMC image in extracted folder
         raw_image = releases.find_raw_image_in_dir(extracted_dir)
         if not raw_image and not dry_run:
             print(f"[-] No raw eMMC image (full_emmc.bin) found inside {extracted_dir.name}.", file=sys.stderr)
@@ -465,14 +454,10 @@ def handle_linux_install(
             if not raw_image.exists():
                 edl.create_synthetic_raw_image(raw_image)
 
-    # 3. Ensure device is in EDL mode
     if not ensure_device_in_edl(device, dry_run=dry_run):
         print("[-] Device must be in Qualcomm 9008 EDL mode to flash.", file=sys.stderr)
         return False
 
-    # 7. Inject calibration in-place and flash raw image via EDL.
-    # A full dump taken from this stick in this session gives its exact eMMC size;
-    # otherwise flash_raw_emmc_via_edl reads it from the stick's GPT.
     device_sectors: Optional[int] = None
     if backup_dir and (backup_dir / "full_emmc.bin").exists():
         device_sectors = (backup_dir / "full_emmc.bin").stat().st_size // 512
@@ -541,7 +526,6 @@ def handle_stock_recovery(
         print("    Please ensure 'loaders/prog_emmc_firehose_8916.mbn' exists and retry.\n", file=sys.stderr)
         return False
 
-    # 1. Locate latest backup with full_emmc.bin
     backup_dir = edl.find_latest_valid_backup(PROJECT_ROOT, device.id, require_stock=True)
     if not backup_dir and not dry_run:
         print("[-] No valid full_emmc.bin backup found in backups/.", file=sys.stderr)
@@ -555,12 +539,10 @@ def handle_stock_recovery(
     image_path = backup_dir / "full_emmc.bin"
     print(f"[*] Found backup: {image_path.relative_to(PROJECT_ROOT) if not dry_run else image_path.name}")
 
-    # 2. Ensure device is in EDL mode
     if not ensure_device_in_edl(device, dry_run=dry_run):
         print("[-] Device must be in Qualcomm 9008 EDL mode to restore backup.", file=sys.stderr)
         return False
 
-    # 3. Flash full backup image directly (no injection needed as it already has original calibration)
     flash_ok = edl.flash_raw_emmc_via_edl(
         image_path=image_path,
         inject_calibration=False,
@@ -614,7 +596,6 @@ def handle_create_release_image(
         print(f"[-] Dump file not found: {raw_image}", file=sys.stderr)
         return False
 
-    # Reboot device back so it is not stuck in EDL mode
     print("[*] eMMC dump complete. Rebooting device (edl reset)...")
     edl.run_edl_command(["reset"], loader=loader, dry_run=dry_run)
 
@@ -636,7 +617,6 @@ def handle_create_release_image(
         print(f"{s['partition']:<16} {s['start_sector']:<14} {s['num_sectors']:<12} {format_size(s['byte_size']):<10}")
     print("-" * 65)
 
-    # Package into dist/
     dist_dir = (PROJECT_ROOT / ".cache" / "dry_run_dist") if dry_run else (PROJECT_ROOT / "dist")
     zip_path = dist_dir / f"openstick-{device.id}-linux.zip"
     print(f"\n[*] Packaging sanitized firmware into {zip_path.name}...")
@@ -650,7 +630,6 @@ def handle_create_release_image(
         print("[-] Packaging release zip failed.", file=sys.stderr)
         return False
 
-    # Also update local cache if cached releases exist
     releases_cache_root = PROJECT_ROOT / ".cache" / "releases"
     if releases_cache_root.exists() and not dry_run:
         for cached_tag_dir in releases_cache_root.iterdir():
@@ -722,19 +701,16 @@ def main():
     parser.add_argument("--find", action="store_true", help="Scan network to find connected OpenStick running Linux")
     args = parser.parse_args()
 
-    # Sanitizer CLI flag
     if args.sanitize_image:
         success = handle_sanitize_image(args.sanitize_image)
         sys.exit(0 if success else 1)
 
-    # Bootstrap virtual environment automatically if not already running in one
     if not args.skip_bootstrap and not args.dry_run:
         ensure_environment(project_root=PROJECT_ROOT, dry_run=args.dry_run)
 
     print_banner()
     set_last_detected_imei(None)
 
-    # Create release image CLI flag
     if args.create_release:
         if args.board:
             dev = get_device_by_id(args.board)
@@ -748,7 +724,6 @@ def main():
         success = handle_create_release_image(dev, dry_run=args.dry_run)
         sys.exit(0 if success else 1)
 
-    # Network scanner CLI flag
     if args.find:
         print("\n[*] Scanning network interfaces for connected OpenStick device...")
         result = network.find_stick_device(dry_run=args.dry_run)
@@ -760,7 +735,6 @@ def main():
             network.print_discovery_summary(ip=None)
         return
 
-    # Step 1: Board Selection
     if args.custom_image and not args.board:
         device = CUSTOM_DEVICE
     elif args.board:
@@ -775,7 +749,6 @@ def main():
 
     show_device_info(device)
 
-    # Step 2: Stock Partition Backup
     backup_dir: Optional[Path] = None
     do_backup = prompt_backup_partitions()
     if do_backup:
@@ -804,7 +777,6 @@ def main():
                     print("[-] That backup does not contain complete calibration data. Aborting.", file=sys.stderr)
                     sys.exit(1)
 
-    # Step 3: Action Selection (Install Linux vs. Restore Stock Backup vs. Create Release vs. Exit)
     action = show_action_menu(device)
     if action == "linux":
         handle_linux_install(
