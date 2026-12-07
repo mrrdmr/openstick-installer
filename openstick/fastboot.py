@@ -27,7 +27,6 @@ def is_fastboot_usb_connected() -> bool:
     Check if a device in Qualcomm Fastboot/bootloader mode (05C6:9091)
     is physically connected over USB, even if OS fastboot drivers are not bound.
     """
-    # 1. pyusb check
     try:
         import usb.core
 
@@ -37,7 +36,6 @@ def is_fastboot_usb_connected() -> bool:
     except Exception:
         pass
 
-    # 2. pyserial check
     try:
         import serial.tools.list_ports
 
@@ -52,13 +50,13 @@ def is_fastboot_usb_connected() -> bool:
     except Exception:
         pass
 
-    # 3. macOS system_profiler
     if sys.platform == "darwin":
         try:
             res = subprocess.run(
                 ["system_profiler", "SPUSBDataType"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             out = res.stdout.lower()
@@ -67,10 +65,15 @@ def is_fastboot_usb_connected() -> bool:
         except Exception:
             pass
 
-    # 4. Linux lsusb
     if shutil.which("lsusb"):
         try:
-            res = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=5)
+            res = subprocess.run(
+                ["lsusb"],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
             if "05c6:9091" in res.stdout.lower():
                 return True
         except Exception:
@@ -88,7 +91,8 @@ def get_fastboot_devices() -> List[FastbootDevice]:
         res = subprocess.run(
             ["fastboot", "devices"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
     except (subprocess.SubprocessError, FileNotFoundError):
@@ -121,10 +125,6 @@ def wait_for_device(timeout: int = 5) -> Optional[FastbootDevice]:
 def reboot_to_edl(serial: Optional[str] = None, dry_run: bool = False) -> bool:
     """
     Reboot connected device from fastboot into Qualcomm Emergency Download (EDL / 9008) mode.
-    Tries in priority order:
-      1. 'fastboot oem reboot-edl' (verified standard on MSM8916 OpenStick aboot bootloader)
-      2. 'fastboot oem edl' (fallback)
-      3. 'fastboot reboot-edl' (fallback on specific platform tools builds)
     """
     if dry_run:
         print("[DRY-RUN] Simulating 'fastboot oem reboot-edl'...")
@@ -143,8 +143,14 @@ def reboot_to_edl(serial: Optional[str] = None, dry_run: bool = False) -> bool:
     for cmd_args in commands:
         cmd = cmd_prefix + cmd_args
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            combined = (res.stdout + "\n" + res.stderr).lower()
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
             if "unknown command" in combined or "failed" in combined:
                 continue
             if res.returncode == 0 or "okay" in combined:
@@ -167,7 +173,13 @@ def reboot_bootloader(serial: Optional[str] = None, dry_run: bool = False) -> bo
     cmd.extend(["reboot", "bootloader"])
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
         return res.returncode == 0
     except subprocess.SubprocessError:
         return False

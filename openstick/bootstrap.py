@@ -80,7 +80,8 @@ def create_venv(venv_dir: Path) -> bool:
                 [sys.executable, "-m", "venv", str(venv_dir)],
                 check=True,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             print("[+] Virtual environment created successfully.")
             return True
@@ -205,20 +206,25 @@ def install_requirements(pip_bin: Path, req_file: Path, project_root: Optional[P
         return False
 
     pip_cmd = _get_pip_cmd(pip_bin)
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8:replace"
+
     print(f"[*] Installing required dependencies from {req_file.name}...")
     try:
-        # Upgrade pip first (silently ignore if fails)
         subprocess.run(
             pip_cmd + ["install", "--upgrade", "pip"],
+            env=env,
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        # Install requirements
         subprocess.run(
             pip_cmd + ["install", "-r", str(req_file)],
+            env=env,
             check=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         print("[+] Core dependencies installed successfully.")
 
@@ -234,12 +240,15 @@ def install_requirements(pip_bin: Path, req_file: Path, project_root: Optional[P
 def re_exec_in_venv(python_bin: Path):
     """Re-execute the current process inside the virtual environment Python."""
     print(f"[*] Switching execution into virtual environment ({python_bin})...\n")
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8:replace"
     args = [str(python_bin)] + sys.argv
     if sys.platform == "win32":
-        code = subprocess.call(args)
+        code = subprocess.call(args, env=env)
         sys.exit(code)
     else:
-        os.execv(str(python_bin), args)
+        os.execve(str(python_bin), args, env)
 
 
 def ensure_environment(project_root: Optional[Path] = None, dry_run: bool = False) -> bool:
@@ -260,18 +269,15 @@ def ensure_environment(project_root: Optional[Path] = None, dry_run: bool = Fals
     in_venv = is_in_venv()
     missing = check_missing_modules()
 
-    # Case 1: Already inside an active virtual environment with all dependencies satisfied
     if in_venv and not missing:
         return True
 
-    # Case 2: Already in active venv, but some dependencies are missing
     if in_venv and missing:
         print(f"[*] Running in virtual environment, installing missing dependencies: {', '.join(missing)}...")
         current_pip = shutil.which("pip") or str(pip_bin)
         success = install_requirements(Path(current_pip), req_file, project_root=project_root)
         return success
 
-    # Case 3: Running from system Python - automatically set up .venv
     print("\n" + "=" * 60)
     print("       OpenStick Installer - Automatic Setup")
     print("=" * 60)
@@ -285,6 +291,5 @@ def ensure_environment(project_root: Optional[Path] = None, dry_run: bool = Fals
         print("[-] Automatic dependency installation failed.", file=sys.stderr)
         sys.exit(1)
 
-    # Re-execute seamlessly inside the newly created .venv
     re_exec_in_venv(python_bin)
     return True

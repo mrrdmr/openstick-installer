@@ -84,7 +84,8 @@ def detect_edl_via_system_profiler() -> bool:
         res = subprocess.run(
             ["system_profiler", "SPUSBDataType"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         output = res.stdout.lower()
@@ -102,7 +103,13 @@ def detect_edl_via_lsusb() -> bool:
     if not shutil.which("lsusb"):
         return False
     try:
-        res = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=5)
+        res = subprocess.run(
+            ["lsusb"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
         output = res.stdout.lower()
         return "05c6:9008" in output or ("9008" in output and "qualcomm" in output)
     except Exception:
@@ -150,24 +157,26 @@ def find_edl_runner() -> Optional[List[str]]:
     2. Current Python module 'python -m edl'
     3. Cloned/local './edl/edl.py'
     """
-    # 1. System PATH
     if shutil.which("edl"):
         return ["edl"]
 
-    # 2. Python module
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     try:
         res = subprocess.run(
-            [sys.executable, "-m", "edl", "--help"],
+            [sys.executable, "-X", "utf8", "-m", "edl", "--help"],
+            env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
         )
-        if res.returncode == 0 or "Qualcomm" in res.stdout or "Qualcomm" in res.stderr:
+        if res.returncode == 0 or "Qualcomm" in (res.stdout or "") or "Qualcomm" in (res.stderr or ""):
             return [sys.executable, "-m", "edl"]
     except Exception:
         pass
 
-    # 3. Local script in repo
     local_edl = Path(__file__).resolve().parent.parent / "edl" / "edl.py"
     if local_edl.exists():
         return [sys.executable, str(local_edl)]
@@ -193,11 +202,9 @@ def resolve_loader(device_loader: Optional[str] = None) -> Optional[Path]:
     if default_loader.exists():
         return default_loader
 
-    # Fallback: check edl/Loaders/ for MSM8916 compatible loader
     repo_root = Path(__file__).resolve().parent.parent
     edl_loaders = repo_root / "edl" / "Loaders"
     if edl_loaders.is_dir():
-        # Known generic MSM8916 firehose programmer in bkerler/Loaders
         candidate_paths = [
             edl_loaders / "lenovo_motorola" / "007050e100000000_99c8c13e374c34d8_fhprg_peek.bin",
             edl_loaders / "xiaomi" / "prog_emmc_firehose_8916_gucci_peek.mbn",
@@ -294,7 +301,6 @@ def run_edl_command(args: List[str], loader: Optional[Path] = None, dry_run: boo
             cwd=str(edl_dir) if edl_dir.exists() else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             encoding="utf-8",
             errors="replace",
         )
@@ -329,7 +335,6 @@ def run_edl_command(args: List[str], loader: Optional[Path] = None, dry_run: boo
         print(f"[-] EDL execution error: {e}", file=sys.stderr)
         return False
     finally:
-        # Also runs on Ctrl-C/SIGTERM, so the child never keeps the stick in Firehose mode.
         _terminate_process(proc)
         _stop_spinner()
         with contextlib.suppress(ValueError):
@@ -421,8 +426,6 @@ def parse_gpt_from_raw_image(image_path: Path) -> Dict[str, Dict]:
         raise FileNotFoundError(f"Raw image file not found: {image_path}")
 
     with open(image_path, "rb") as f:
-        # Sector 0 is Protective MBR (512 bytes)
-        # Sector 1 is Primary GPT Header at offset 512
         f.seek(512)
         gpt_header_raw = f.read(512)
         if len(gpt_header_raw) < 92:
@@ -432,13 +435,7 @@ def parse_gpt_from_raw_image(image_path: Path) -> Dict[str, Dict]:
         if signature != b"EFI PART":
             raise ValueError(f"Invalid GPT signature: {signature!r} (expected b'EFI PART').")
 
-        # Unpack GPT Header fields
-        # Format: < 8s 4s I I 4x Q Q Q Q 16s Q I I (88 bytes)
         fields = struct.unpack("<8s4sII4xQQQQ16sQII", gpt_header_raw[:88])
-        # fields:
-        # 0: sig, 1: rev, 2: hdr_size, 3: crc, 4: curr_lba, 5: backup_lba,
-        # 6: first_usable, 7: last_usable, 8: disk_guid, 9: part_entry_lba,
-        # 10: num_part_entries, 11: part_entry_size
         current_lba = fields[4]
         backup_lba = fields[5]
         first_usable_lba = fields[6]
@@ -460,7 +457,6 @@ def parse_gpt_from_raw_image(image_path: Path) -> Dict[str, Dict]:
             }
         }
 
-        # Seek to Partition Entries Array (typically LBA 2 -> offset 1024)
         entry_offset = part_entry_lba * 512
         f.seek(entry_offset)
         entries_data = f.read(num_part_entries * part_entry_size)
@@ -472,7 +468,7 @@ def parse_gpt_from_raw_image(image_path: Path) -> Dict[str, Dict]:
 
             type_guid = entry_bytes[0:16]
             if type_guid == b"\x00" * 16:
-                continue  # Unused partition entry
+                continue
 
             unique_guid = entry_bytes[16:32]
             starting_lba, ending_lba, attributes = struct.unpack("<QQQ", entry_bytes[32:56])
@@ -575,7 +571,6 @@ def extract_partitions_from_raw_image(
         print(f"[-] GPT parse error for {image_path}: {e}", file=sys.stderr)
         return False
 
-    # Read everything before writing, so a truncated dump leaves no short sidecars behind.
     extracted: Dict[str, bytes] = {}
     with open(image_path, "rb") as f:
         for part_name in partitions:
@@ -619,7 +614,7 @@ def sanitize_raw_image(
 
     gpt = parse_gpt_from_raw_image(image_path)
     wiped_summary = []
-    chunk_size = 1024 * 1024  # 1 MB chunks
+    chunk_size = 1024 * 1024
     zero_chunk = b"\x00" * chunk_size
 
     with open(image_path, "r+b") as f:
@@ -649,7 +644,6 @@ def sanitize_raw_image(
 
         f.flush()
 
-    # Pass 2: Clean rootfs sensitive files (logs, history) and ensure led-test is installed
     if clean_rootfs:
         clean_rootfs_sensitive_data(image_path, inject_led_test=True, dry_run=dry_run)
 
@@ -715,10 +709,8 @@ def clean_rootfs_sensitive_data(
     dry_run: bool = False,
 ) -> Tuple[bool, List[str]]:
     """
-    Remove sensitive user and host artifacts (.bash_history, user SSH keys,
-    SSH host keys, logs) directly from the ext4 rootfs partition inside a raw eMMC
-    image using debugfs. Also installs ssh-check-hostkeys.service to regenerate
-    SSH host keys on first boot and ensures /usr/local/bin/led-test is injected.
+    Remove sensitive user and host artifacts directly from the ext4 rootfs partition
+    inside a raw eMMC image using debugfs.
     """
     if dry_run:
         print(f"[DRY-RUN] Simulating rootfs sensitive data cleanup on {image_path.name}...")
@@ -739,7 +731,6 @@ def clean_rootfs_sensitive_data(
         return True, []
 
     offset = rootfs_info["byte_offset"]
-    # Check if partition contains valid ext4 superblock magic (0xef53 at offset 1024 + 0x38)
     try:
         with open(image_path, "rb") as f:
             f.seek(offset + 1080)
@@ -784,12 +775,12 @@ def clean_rootfs_sensitive_data(
         "/var/log/messages",
     ]
 
-    # Discover any additional /etc/ssh/ssh_host_* files dynamically
     try:
         ls_ssh = subprocess.run(
             [str(debugfs_bin), "-R", "ls -p /etc/ssh", debugfs_target],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
         for line in (ls_ssh.stdout or "").splitlines():
@@ -803,13 +794,12 @@ def clean_rootfs_sensitive_data(
     except Exception:
         pass
 
-    # Also discover and remove systemd binary journal files (/var/log/journal/<machine-id>/*.journal*)
-    # which can otherwise retain ModemManager IMEI and session logs.
     try:
         ls_journal = subprocess.run(
             [str(debugfs_bin), "-R", "ls -p /var/log/journal", debugfs_target],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
         for line in (ls_journal.stdout or "").splitlines():
@@ -822,7 +812,8 @@ def clean_rootfs_sensitive_data(
                     sub_ls = subprocess.run(
                         [str(debugfs_bin), "-R", f"ls -p /var/log/journal/{entry_name}", debugfs_target],
                         capture_output=True,
-                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=15,
                     )
                     for sub_line in (sub_ls.stdout or "").splitlines():
@@ -840,16 +831,15 @@ def clean_rootfs_sensitive_data(
     cleaned_items.extend(files_to_remove)
 
     try:
-        # Step 1: Unlink sensitive files via debugfs cleanly
         subprocess.run(
             [str(debugfs_bin), "-w", debugfs_target],
             input="\n".join(rm_commands) + "\n",
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
 
-        # Step 2: Inject ssh-check-hostkeys.service to regenerate SSH host keys on first boot
         if inject_ssh_hostkey_service:
             with tempfile.TemporaryDirectory() as tmpdir:
                 unit_file = Path(tmpdir) / "ssh-check-hostkeys.service"
@@ -877,12 +867,12 @@ def clean_rootfs_sensitive_data(
                     [str(debugfs_bin), "-w", debugfs_target],
                     input="\n".join(hostkey_cmds) + "\n",
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=60,
                 )
                 cleaned_items.append(f"{unit_dest} (injected)")
 
-        # Step 3: Inject /usr/local/bin/led-test if requested
         if inject_led_test:
             repo_root = Path(__file__).resolve().parent.parent
             led_test_script = repo_root / "openstick" / "scripts" / "led-test"
@@ -898,7 +888,8 @@ def clean_rootfs_sensitive_data(
                     [str(debugfs_bin), "-w", debugfs_target],
                     input="\n".join(inject_cmds) + "\n",
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=60,
                 )
                 cleaned_items.append("/usr/local/bin/led-test (injected)")
@@ -923,7 +914,7 @@ def compress_raw_image_to_zip(
         output_zip.parent.mkdir(parents=True, exist_ok=True)
         output_zip.write_bytes(b"PKmockzip")
         sha_file = output_zip.with_suffix(".zip.sha256")
-        sha_file.write_text(f"mocksha256  {output_zip.name}\n")
+        sha_file.write_text(f"mocksha256  {output_zip.name}\n", encoding="utf-8")
         return True, "mocksha256"
 
     import hashlib
@@ -943,7 +934,6 @@ def compress_raw_image_to_zip(
             output_zip.unlink()
         shutil.move(str(temp_zip), str(output_zip))
 
-        # Calculate sha256
         print(f"[*] Calculating SHA-256 checksum for {output_zip.name}...")
         hasher = hashlib.sha256()
         with open(output_zip, "rb") as f:
@@ -952,7 +942,7 @@ def compress_raw_image_to_zip(
         digest = hasher.hexdigest()
 
         sha_file = output_zip.with_suffix(".zip.sha256")
-        sha_file.write_text(f"{digest}  {output_zip.name}\n")
+        sha_file.write_text(f"{digest}  {output_zip.name}\n", encoding="utf-8")
         print(f"[+] SHA-256: {digest}")
         return True, digest
     except Exception as e:
@@ -982,7 +972,6 @@ def inject_partitions_into_raw_image(
     gpt = parse_gpt_from_raw_image(image_path)
     injected: List[str] = []
 
-    # Validate every source before opening the target, so a bad sidecar cannot leave a half-injected image.
     sources: Dict[str, Path] = {}
     for part_name in partitions:
         if part_name not in gpt:
@@ -1023,7 +1012,6 @@ def inject_partitions_into_raw_image(
             f.seek(target_info["byte_offset"])
             f.write(part_bytes)
 
-            # Pad remainder with zeros if file is smaller than partition slot
             if len(part_bytes) < target_size:
                 f.write(b"\x00" * (target_size - len(part_bytes)))
 
@@ -1057,18 +1045,13 @@ def execute_raw_emmc_backup(
     dry_run: bool = False,
 ) -> bool:
     """
-    Execute full raw eMMC clone via EDL:
-    edl rf <backup_dir>/full_emmc.bin --memory=eMMC [--loader=<loader>]
-    Automatically extracts calibration partitions to:
-      1. <backup_dir>/calibration/ (per-run archive)
-      2. calibration_dir (active top-level folder)
+    Execute full raw eMMC clone via EDL.
     """
     backup_dir.mkdir(parents=True, exist_ok=True)
     image_path = backup_dir / "full_emmc.bin"
 
     if dry_run:
         print(f"[DRY-RUN] Simulating full raw eMMC backup into {image_path}...")
-        # Create minimal synthetic raw image for dry-run verification
         create_synthetic_raw_image(image_path)
         archived_calib = backup_dir / "calibration"
         extract_partitions_from_raw_image(image_path, archived_calib)
@@ -1127,7 +1110,6 @@ def verify_raw_backup(
         default=0,
     )
 
-    # Check calibration files in backup_dir/calibration or backup_dir
     calib_dir = backup_dir / "calibration"
     if not calib_dir.exists():
         calib_dir = backup_dir
@@ -1186,13 +1168,14 @@ def verify_raw_backup(
 
 
 SECTOR_SIZE = 512
-GPT_BACKUP_SECTORS = 33  # backup partition entries (32) + backup header (1)
+GPT_BACKUP_SECTORS = 33
 
 
 def read_device_total_sectors(loader: Optional[Path] = None) -> Optional[int]:
     """
     Read the stick's primary GPT over EDL and return the eMMC size in sectors,
-    taken from the header's backup LBA. Returns None if it cannot be determined.
+    taken from the header's backup LBA. Returns None if it cannot be determined
+    or if the on-device GPT header contains an implausibly small backup LBA.
     """
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "device_gpt.bin"
@@ -1202,13 +1185,16 @@ def read_device_total_sectors(loader: Optional[Path] = None) -> Optional[int]:
     if len(data) < 2 * SECTOR_SIZE or data[SECTOR_SIZE : SECTOR_SIZE + 8] != b"EFI PART":
         return None
     backup_lba = struct.unpack_from("<Q", data, SECTOR_SIZE + 32)[0]
-    return backup_lba + 1
+    total_sectors = backup_lba + 1
+    # MSM8916 sticks have 4GB/8GB eMMC; values under ~3.5GB indicate a corrupt/truncated GPT on device
+    if total_sectors < 7_000_000:
+        return None
+    return total_sectors
 
 
 def check_image_fits(image_path: Path, device_sectors: int) -> Tuple[bool, str]:
     """
-    Check that a raw image fits on an eMMC of device_sectors sectors: the file itself,
-    and every GPT partition, which must end before the device's backup GPT.
+    Check that a raw image fits on an eMMC of device_sectors sectors.
     """
     gpt = parse_gpt_from_raw_image(image_path)
     parts = [p for name, p in gpt.items() if name != "__metadata__"]
@@ -1232,8 +1218,7 @@ def check_image_fits(image_path: Path, device_sectors: int) -> Tuple[bool, str]:
 def verify_flashed_image(image_path: Path, loader: Optional[Path] = None, sample_sectors: int = 64) -> bool:
     """
     Read back the GPT plus the first and last sectors of every partition and compare
-    them with the image. edl can report success for writes the device rejected
-    (bkerler/edl#809), so its exit status alone does not prove anything was written.
+    them with the image.
     """
     gpt = parse_gpt_from_raw_image(image_path)
     regions = [(0, 34)]
@@ -1275,12 +1260,7 @@ def flash_raw_emmc_via_edl(
     device_sectors: Optional[int] = None,
 ) -> bool:
     """
-    Flash a raw eMMC image via EDL mode:
-    1. Checks the image fits this stick's eMMC (device_sectors, or read from its GPT).
-    2. Injects calibration partitions in-place if requested.
-    3. Runs 'edl wf <image_path> --memory=eMMC'.
-    4. Verifies the write by reading back the GPT and partition edges.
-    5. Runs 'edl reset' to reboot stick.
+    Flash a raw eMMC image via EDL mode.
     """
     if not image_path.exists() and not dry_run:
         print(f"[-] Image file not found: {image_path}", file=sys.stderr)
@@ -1401,8 +1381,6 @@ def find_latest_valid_backup(
 ) -> Optional[Path]:
     """
     Find the most recent valid backup directory containing an unsanitized full_emmc.bin.
-    Excludes release dump folders ('_release_') and, when require_stock=True,
-    prioritizes Stock Android backups (containing 'system' in GPT) over Linux dumps.
     """
     backups_dir = project_root / "backups"
     if not backups_dir.exists():
@@ -1411,7 +1389,6 @@ def find_latest_valid_backup(
     prefix = f"{device_id.lower()}_"
 
     def _backup_sort_key(d: Path) -> Tuple[str, float, str]:
-        # Extract embedded timestamp if present: e.g. YYYYMMDD_HHMMSS
         m = re.search(r"(\d{8}_\d{6})", d.name)
         ts_str = m.group(1) if m else ""
         try:
@@ -1473,13 +1450,11 @@ def create_synthetic_raw_image(
 ) -> None:
     """
     Generate a minimal synthetic raw eMMC image containing a valid Protective MBR,
-    Primary GPT Header, and partition entries array for testing. The declared eMMC size
-    defaults to the generated file's own size, so the GPT never lies about the dump.
+    Primary GPT Header, and partition entries array for testing.
     """
     import zlib
 
     if partitions is None:
-        # Compact sector counts for fast unit tests and dry-runs (~2.7 MB file)
         partitions = [
             ("sbl1", 40, 64),
             ("fsc", 4096, 2),
@@ -1497,32 +1472,27 @@ def create_synthetic_raw_image(
     num_part_entries = 128
     part_entry_size = 128
 
-    # Calculate required image size to contain partition array
     max_sector = max(s + count for _, s, count in partitions)
-    header_sectors = 34  # MBR (0) + GPT Header (1) + 32 sectors for 128 entries
+    header_sectors = 34
     file_sectors = max(max_sector, header_sectors + 64)
     if num_total_sectors is None:
         num_total_sectors = file_sectors
 
     image_path.parent.mkdir(parents=True, exist_ok=True)
     with open(image_path, "wb") as f:
-        # Write empty file up to file_sectors
         f.seek(file_sectors * sector_size - 1)
         f.write(b"\x00")
 
-        # 1. Protective MBR (Sector 0)
         f.seek(0)
         mbr = bytearray(512)
         mbr[510:512] = b"\x55\xAA"
-        # Partition 1 entry in MBR (offset 446)
-        mbr[446 + 4] = 0xEE  # GPT Protective partition type
-        struct.pack_into("<I", mbr, 446 + 8, 1)  # Starting LBA 1
+        mbr[446 + 4] = 0xEE
+        struct.pack_into("<I", mbr, 446 + 8, 1)
         struct.pack_into("<I", mbr, 446 + 12, min(0xFFFFFFFF, num_total_sectors - 1))
         f.write(mbr)
 
-        # 2. Build Partition Entries Array (Sector 2, offset 1024)
         entries_buf = bytearray(num_part_entries * part_entry_size)
-        type_guid = bytes.fromhex("ebd0a0a2b9e5443387c068b6b72699c7")  # Basic Data
+        type_guid = bytes.fromhex("ebd0a0a2b9e5443387c068b6b72699c7")
         for i, (name, start, count) in enumerate(partitions):
             entry = bytearray(part_entry_size)
             entry[0:16] = type_guid
@@ -1535,17 +1505,16 @@ def create_synthetic_raw_image(
 
         entries_crc = zlib.crc32(entries_buf) & 0xFFFFFFFF
 
-        # 3. Primary GPT Header (Sector 1, offset 512)
         f.seek(512)
         gpt_header = bytearray(512)
         struct.pack_into("<8s", gpt_header, 0, b"EFI PART")
         struct.pack_into("<4s", gpt_header, 8, b"\x00\x00\x01\x00")
-        struct.pack_into("<I", gpt_header, 12, 92)  # Header size
-        struct.pack_into("<Q", gpt_header, 24, 1)   # Current LBA
-        struct.pack_into("<Q", gpt_header, 32, num_total_sectors - 1)  # Backup LBA
-        struct.pack_into("<Q", gpt_header, 40, 34)  # First usable LBA
-        struct.pack_into("<Q", gpt_header, 48, num_total_sectors - 34)  # Last usable LBA
-        struct.pack_into("<Q", gpt_header, 72, 2)   # Partition entries LBA
+        struct.pack_into("<I", gpt_header, 12, 92)
+        struct.pack_into("<Q", gpt_header, 24, 1)
+        struct.pack_into("<Q", gpt_header, 32, num_total_sectors - 1)
+        struct.pack_into("<Q", gpt_header, 40, 34)
+        struct.pack_into("<Q", gpt_header, 48, num_total_sectors - 34)
+        struct.pack_into("<Q", gpt_header, 72, 2)
         struct.pack_into("<I", gpt_header, 80, num_part_entries)
         struct.pack_into("<I", gpt_header, 84, part_entry_size)
         struct.pack_into("<I", gpt_header, 88, entries_crc)
@@ -1553,13 +1522,10 @@ def create_synthetic_raw_image(
         struct.pack_into("<I", gpt_header, 16, header_crc)
         f.write(gpt_header)
 
-        # Write Partition Entries Array
         f.seek(1024)
         f.write(entries_buf)
 
-        # Write dummy data into partition sectors
         for name, start, count in partitions:
             f.seek(start * sector_size)
-            # Write identifying tag inside the partition
             tag = f"PARTITION_{name.upper()}".encode("ascii")
             f.write((tag * ((count * sector_size // len(tag)) + 1))[: count * sector_size])

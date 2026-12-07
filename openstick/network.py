@@ -62,6 +62,16 @@ DEFAULT_SSH_PASSWORD = "1"
 DEFAULT_SSH_PORT = 22
 
 
+def _decode_console_bytes(raw: bytes) -> str:
+    """Safely decode console output across UTF-8 and Windows OEM/ANSI codepages."""
+    for enc in ("utf-8", "cp866", "cp1251"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _is_usb_gadget_port_name(name: str) -> bool:
     """Return True if an adapter or hardware port description looks like a USB gadget NIC."""
     if not name:
@@ -136,7 +146,6 @@ def get_candidate_ips() -> List[str]:
     """
     Retrieve candidate IP addresses for the OpenStick device,
     combining standard default subnets with dynamically discovered USB gadget gateways.
-    Intentionally excludes regular Wi-Fi / LAN default gateways (e.g. home routers at 192.168.1.1).
     """
     candidates = list(DEFAULT_CANDIDATE_IPS)
 
@@ -145,7 +154,8 @@ def get_candidate_ips() -> List[str]:
             hw_out = subprocess.run(
                 ["networksetup", "-listallhardwareports"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
             ).stdout
             usb_ifaces = _get_darwin_usb_gadget_ifaces(hw_out)
@@ -153,7 +163,8 @@ def get_candidate_ips() -> List[str]:
                 out = subprocess.run(
                     ["netstat", "-rn", "-f", "inet"],
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=3,
                 ).stdout
                 for line in out.splitlines():
@@ -172,7 +183,8 @@ def get_candidate_ips() -> List[str]:
                 out = subprocess.run(
                     ["ip", "-4", "route", "show"],
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=3,
                 ).stdout
                 for line in out.splitlines():
@@ -189,7 +201,7 @@ def get_candidate_ips() -> List[str]:
                             candidates.append(gw)
             except Exception:
                 try:
-                    with open("/proc/net/route", "r") as f:
+                    with open("/proc/net/route", "r", encoding="utf-8", errors="replace") as f:
                         for line in f.readlines()[1:]:
                             fields = line.strip().split()
                             if len(fields) >= 3 and _is_linux_usb_net_iface(fields[0]):
@@ -203,12 +215,12 @@ def get_candidate_ips() -> List[str]:
                     pass
         elif sys.platform == "win32":
             try:
-                out_ipcfg = subprocess.run(
+                raw_ipcfg = subprocess.run(
                     ["ipconfig", "/all"],
                     capture_output=True,
-                    text=True,
                     timeout=3,
                 ).stdout
+                out_ipcfg = _decode_console_bytes(raw_ipcfg)
                 for gw_ip in _extract_windows_usb_gadget_gateways(out_ipcfg):
                     if gw_ip not in candidates:
                         candidates.append(gw_ip)
@@ -223,7 +235,6 @@ def get_candidate_ips() -> List[str]:
 def is_openstick_ssh_banner(banner: str) -> bool:
     """
     Validate whether an SSH identification string belongs to an OpenStick Debian installation.
-    Rejects router/embedded SSH daemons (Dropbear, MikroTik ROSSH, Cisco) and non-Debian OSes.
     """
     if not banner:
         return False
@@ -238,7 +249,6 @@ def is_openstick_ssh_banner(banner: str) -> bool:
 def probe_ssh_endpoint(ip: str, port: int = DEFAULT_SSH_PORT, timeout: float = 0.8) -> Optional[str]:
     """
     Quickly probe a candidate IP on SSH port 22 and read the software identification banner.
-    Returns the decoded banner string if an OpenStick-compatible OpenSSH service responds, or None.
     """
     try:
         with socket.create_connection((ip, port), timeout=timeout) as sock:
@@ -257,7 +267,6 @@ def probe_ssh_endpoint(ip: str, port: int = DEFAULT_SSH_PORT, timeout: float = 0
 def find_stick_device(dry_run: bool = False, timeout: float = 0.8) -> Optional[Tuple[str, str]]:
     """
     Scan candidate IP addresses to locate a responsive OpenStick device running SSH.
-    Returns a tuple of (ip, banner) if found, or None.
     """
     if dry_run:
         print("[DRY-RUN] Simulating OpenStick device discovery...")
@@ -274,7 +283,6 @@ def find_stick_device(dry_run: bool = False, timeout: float = 0.8) -> Optional[T
 def wait_for_debian_boot(timeout: int = 60, dry_run: bool = False) -> Optional[str]:
     """
     Poll network interfaces until the device boots into Debian Linux and responds on SSH.
-    Displays continuous progress feedback.
     """
     if dry_run:
         print("\n[*] [DRY-RUN] Simulating post-flash Debian Linux boot detection...")
@@ -346,7 +354,6 @@ def parse_imei_from_output(output: Optional[str]) -> Optional[str]:
             if validate_imei(cand):
                 return cand
 
-    # Unlabeled fallback (e.g. raw AT+CGSN response): require 15-digit Luhn-valid IMEI
     for cand in re.findall(r"\b([0-9]{15})\b", output):
         if validate_imei(cand):
             return cand
@@ -377,9 +384,6 @@ def get_stick_imei(
 ) -> Optional[str]:
     """
     Query the cellular modem IMEI from a booted OpenStick Debian system over SSH.
-    Polls ModemManager (mmcli) inside a single SSH session so post-flash queries succeed
-    even while the MSM8916 baseband remoteproc is still registering after boot, with
-    fallbacks to qmicli and direct AT+CGSN on wwan/smd ports.
     """
     if dry_run:
         return "860123456789014"
@@ -424,14 +428,14 @@ def get_stick_imei(
     target = f"{user}@{ip}"
     cmd_timeout = max(12, attempts * 2 + 8)
 
-    # Method 1: sshpass if available
     sshpass_bin = shutil.which("sshpass")
     if sshpass_bin:
         try:
             res = subprocess.run(
                 [sshpass_bin, "-p", password, ssh_bin] + ssh_opts + [target, remote_cmd],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=cmd_timeout,
             )
             imei = parse_imei_from_output(res.stdout)
@@ -442,11 +446,10 @@ def get_stick_imei(
         except Exception:
             pass
 
-    # Method 2: SSH_ASKPASS on Unix (macOS / Linux)
     if sys.platform != "win32":
         askpass_script = None
         try:
-            with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
                 f.write(f"#!/bin/sh\necho '{password}'\n")
                 askpass_script = f.name
             os.chmod(askpass_script, 0o755)
@@ -461,7 +464,8 @@ def get_stick_imei(
                 env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=cmd_timeout,
             )
             imei = parse_imei_from_output(res.stdout)
@@ -478,13 +482,13 @@ def get_stick_imei(
                 except OSError:
                     pass
 
-    # Method 3: Direct non-interactive SSH invocation (SSH keys / passwordless)
     try:
         res = subprocess.run(
             [ssh_bin, "-o", "BatchMode=yes"] + ssh_opts + [target, remote_cmd],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=cmd_timeout,
         )
         return parse_imei_from_output(res.stdout)
@@ -495,11 +499,8 @@ def get_stick_imei(
 def _did_ssh_reboot_succeed(result: subprocess.CompletedProcess) -> bool:
     """
     Determine whether an SSH reboot invocation authenticated and executed.
-    Note: 'sudo reboot' frequently drops the TCP connection mid-session (exit 255 with empty
-    stderr under LogLevel=ERROR), whereas failed authentication or unreachable hosts report
-    explicit error messages on stderr (or sshpass exit code 5).
     """
-    if result.returncode == 5:  # sshpass: invalid/incorrect password
+    if result.returncode == 5:
         return False
     stderr_text = result.stderr.lower() if isinstance(result.stderr, str) else ""
     failure_markers = (
@@ -527,7 +528,6 @@ def reboot_stick_to_bootloader(
     """
     Issue a remote reboot command over SSH to restart an OpenStick running Linux
     into Bootloader / Fastboot mode (or directly EDL).
-    Handles standard OpenStick Debian credentials ('user' / '1' with passwordless sudo).
     """
     if dry_run:
         print(f"[DRY-RUN] Simulating SSH command to {user}@{ip}: 'sudo systemctl reboot bootloader'...")
@@ -537,7 +537,6 @@ def reboot_stick_to_bootloader(
     if not ssh_bin:
         return False
 
-    # Command sequence to trigger reboot into bootloader / fastboot
     remote_cmd = (
         "sudo systemctl reboot bootloader 2>/dev/null "
         "|| sudo reboot bootloader 2>/dev/null "
@@ -556,14 +555,14 @@ def reboot_stick_to_bootloader(
 
     target = f"{user}@{ip}"
 
-    # Method 1: sshpass if available
     sshpass_bin = shutil.which("sshpass")
     if sshpass_bin:
         try:
             res = subprocess.run(
                 [sshpass_bin, "-p", password, ssh_bin] + ssh_opts + [target, remote_cmd],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             if _did_ssh_reboot_succeed(res):
@@ -573,11 +572,10 @@ def reboot_stick_to_bootloader(
         except Exception:
             pass
 
-    # Method 2: SSH_ASKPASS on Unix (macOS / Linux)
     if sys.platform != "win32":
         askpass_script = None
         try:
-            with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
                 f.write(f"#!/bin/sh\necho '{password}'\n")
                 askpass_script = f.name
             os.chmod(askpass_script, 0o755)
@@ -591,7 +589,8 @@ def reboot_stick_to_bootloader(
                 [ssh_bin] + ssh_opts + [target, remote_cmd],
                 env=env,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             if _did_ssh_reboot_succeed(res):
@@ -607,12 +606,12 @@ def reboot_stick_to_bootloader(
                 except OSError:
                     pass
 
-    # Method 3: Direct non-interactive SSH invocation (works if SSH keys or passwordless SSH is configured)
     try:
         res = subprocess.run(
             [ssh_bin, "-o", "BatchMode=yes"] + ssh_opts + [target, remote_cmd],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=8,
         )
         if _did_ssh_reboot_succeed(res):
@@ -635,8 +634,6 @@ def run_ssh_command(
 ) -> Tuple[bool, str, str]:
     """
     Execute a command on a remote OpenStick Linux system over SSH.
-    Handles password authentication across platforms via sshpass, SSH_ASKPASS, or BatchMode.
-    Returns (success: bool, stdout: str, stderr: str).
     """
     ssh_bin = shutil.which("ssh")
     if not ssh_bin:
@@ -651,25 +648,24 @@ def run_ssh_command(
     ]
     target = f"{user}@{ip}"
 
-    # Method 1: sshpass if available
     sshpass_bin = shutil.which("sshpass")
     if sshpass_bin:
         try:
             res = subprocess.run(
                 [sshpass_bin, "-p", password, ssh_bin] + ssh_opts + [target, remote_cmd],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
             return (res.returncode == 0, res.stdout, res.stderr)
         except Exception as e:
             return False, "", str(e)
 
-    # Method 2: SSH_ASKPASS on Unix (macOS / Linux)
     if sys.platform != "win32":
         askpass_script = None
         try:
-            with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
                 f.write(f"#!/bin/sh\necho '{password}'\n")
                 askpass_script = f.name
             os.chmod(askpass_script, 0o755)
@@ -684,7 +680,8 @@ def run_ssh_command(
                 env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
             return (res.returncode == 0, res.stdout, res.stderr)
@@ -697,13 +694,13 @@ def run_ssh_command(
                 except OSError:
                     pass
 
-    # Method 3: Direct non-interactive SSH invocation
     try:
         res = subprocess.run(
             [ssh_bin, "-o", "BatchMode=yes"] + ssh_opts + [target, remote_cmd],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
         return (res.returncode == 0, res.stdout, res.stderr)
@@ -720,7 +717,6 @@ def ensure_stick_led_test(
 ) -> bool:
     """
     Ensure /usr/local/bin/led-test is present and executable on the target OpenStick.
-    If missing, injects the script directly from openstick/scripts/led-test over SSH.
     """
     if dry_run:
         print(f"[DRY-RUN] Simulating led-test verification on {ip}...")
@@ -759,4 +755,3 @@ def ensure_stick_led_test(
         return True
 
     return False
-

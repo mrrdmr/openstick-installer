@@ -34,7 +34,8 @@ def get_adb_devices() -> List[AdbDevice]:
         res = subprocess.run(
             ["adb", "devices", "-l"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
     except (subprocess.SubprocessError, FileNotFoundError):
@@ -67,7 +68,8 @@ def _is_adb_root(cmd_prefix: List[str]) -> bool:
         res = subprocess.run(
             cmd_prefix + ["shell", "id"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=4,
         )
         return res.returncode == 0 and "uid=0" in (res.stdout or "")
@@ -84,7 +86,8 @@ def _reconnect_tcp_adb_if_needed(serial: Optional[str]) -> None:
         subprocess.run(
             ["adb", "connect", serial],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
     except Exception:
@@ -101,13 +104,17 @@ def prepare_root(serial: Optional[str] = None) -> bool:
     if serial:
         cmd_prefix.extend(["-s", serial])
 
-    # Already running as root (ro.secure=0) — no adbd restart needed
     if _is_adb_root(cmd_prefix):
         return True
 
-    # First attempt: standard 'adb root'
     try:
-        res = subprocess.run(cmd_prefix + ["root"], capture_output=True, text=True, timeout=5)
+        res = subprocess.run(
+            cmd_prefix + ["root"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
         combined = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
         if "already running as root" in combined:
             return True
@@ -119,18 +126,19 @@ def prepare_root(serial: Optional[str] = None) -> bool:
     except Exception:
         pass
 
-    # Second attempt: setprop service.adb.root 1 and restart adbd manually
     try:
         subprocess.run(
             cmd_prefix + ["shell", "setprop service.adb.root 1"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         subprocess.run(
             cmd_prefix + ["shell", "busybox killall adbd || killall adbd"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         _reconnect_tcp_adb_if_needed(serial)
@@ -153,7 +161,7 @@ def reboot_to_edl(serial: Optional[str] = None, dry_run: bool = False) -> bool:
     cmd.extend(["reboot", "edl"])
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
         return res.returncode == 0
     except subprocess.SubprocessError as e:
         print(f"[-] ADB reboot command failed: {e}")
@@ -172,7 +180,7 @@ def reboot_to_bootloader(serial: Optional[str] = None, dry_run: bool = False) ->
     cmd.extend(["reboot", "bootloader"])
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
         return res.returncode == 0
     except subprocess.SubprocessError as e:
         print(f"[-] ADB reboot bootloader command failed: {e}")
@@ -205,7 +213,6 @@ def validate_imei(imei: Optional[str]) -> bool:
     imei = imei.strip()
     if not (imei.isdigit() and len(imei) in (14, 15)):
         return False
-    # Reject dummy strings with uniform digits (e.g. 000000000000000, 111111111111111)
     if len(set(imei)) <= 1:
         return False
 
@@ -220,17 +227,12 @@ def validate_imei(imei: Optional[str]) -> bool:
             total += n
         return total % 10 == 0
 
-    return True  # 14-digit IMEI (IMEI without Luhn check digit)
+    return True
 
 
 def get_device_imei(serial: Optional[str] = None, dry_run: bool = False) -> Optional[str]:
     """
     Query modem IMEI from connected Android device via ADB.
-    Checks:
-      1. Android system properties (persist.radio.imei, gsm.baseband.imei, ro.ril.oem.imei, etc.)
-      2. Android telephony service (dumpsys iphonesubinfo)
-      3. Service call iphonesubinfo 1
-      4. Direct modem AT command (AT+CGSN on /dev/smd11 or /dev/smd0)
     """
     if dry_run:
         return "860123456789014"
@@ -239,7 +241,6 @@ def get_device_imei(serial: Optional[str] = None, dry_run: bool = False) -> Opti
     if serial:
         cmd_prefix.extend(["-s", serial])
 
-    # 1. Check Android system properties
     props_to_check = [
         "persist.radio.imei",
         "persist.radio.imei1",
@@ -252,7 +253,8 @@ def get_device_imei(serial: Optional[str] = None, dry_run: bool = False) -> Opti
             res = subprocess.run(
                 cmd_prefix + ["shell", f"getprop {prop}"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=4,
             )
             candidate = res.stdout.strip()
@@ -261,13 +263,13 @@ def get_device_imei(serial: Optional[str] = None, dry_run: bool = False) -> Opti
         except Exception:
             pass
 
-    # 2. Check dumpsys iphonesubinfo (works even as unprivileged shell on Android 4.4+)
     for svc_name in ("iphonesubinfo", "iphonesubinfo_msim"):
         try:
             res = subprocess.run(
                 cmd_prefix + ["shell", f"dumpsys {svc_name}"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             if res.returncode == 0 and res.stdout:
@@ -282,12 +284,12 @@ def get_device_imei(serial: Optional[str] = None, dry_run: bool = False) -> Opti
         except Exception:
             pass
 
-    # 3. Check service call iphonesubinfo 1
     try:
         res = subprocess.run(
             cmd_prefix + ["shell", "service call iphonesubinfo 1"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         if res.returncode == 0 and res.stdout:
@@ -304,14 +306,13 @@ def get_device_imei(serial: Optional[str] = None, dry_run: bool = False) -> Opti
     except Exception:
         pass
 
-    # 4. Check direct modem AT command on Qualcomm smd ports
-    # Note: Android 4.4 toolbox lacks 'timeout', so spawn background reader before sending AT+CGSN.
     for port in ["/dev/smd11", "/dev/smd0", "/dev/smd7"]:
         try:
             check_port = subprocess.run(
                 cmd_prefix + ["shell", f"[ -e {port} ] && echo yes || echo no"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=2,
             )
             if "yes" not in check_port.stdout.lower():
@@ -327,7 +328,8 @@ def get_device_imei(serial: Optional[str] = None, dry_run: bool = False) -> Opti
             res = subprocess.run(
                 cmd_prefix + ["shell", at_cmd],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=4,
             )
             candidates = re.findall(r"\b([0-9]{14,15})\b", res.stdout)
